@@ -6,12 +6,18 @@ use crate::request::*;
 use crate::response::*;
 use crate::Error;
 use buffered_io::asynch::BufferedWrite;
+#[cfg(feature = "embedded-tls")]
+use core::marker::PhantomData;
 use core::net::SocketAddr;
 use embedded_io::Error as _;
 use embedded_io::ErrorType;
 use embedded_io_async::{Read, Write};
 use embedded_nal_async::{Dns, TcpConnect};
+#[cfg(feature = "embedded-tls")]
+use embedded_tls::{CryptoProvider, CryptoRngCore, NoVerify, TlsCipherSuite, TlsVerifier};
 use nourl::{Url, UrlScheme};
+#[cfg(feature = "embedded-tls")]
+use rand_core::SeedableRng;
 
 /// An async HTTP client that can establish a TCP connection and perform
 /// HTTP requests.
@@ -84,6 +90,54 @@ impl<'a, const RX_SIZE: usize, const TX_SIZE: usize> TlsConfig<'a, RX_SIZE, TX_S
     }
 }
 
+/// I'm refactoring the connect method building of the random number
+/// generation and open method call to explicitly specify the
+/// CryptoProvider type here.
+///
+/// This helps clarify that we are using a crypto provider WITHOUT
+/// certificate verification.
+///
+/// For users who control most of their own technology stack and can
+/// deploy pre-shared keys, this may be acceptable.  But it should be
+/// kept in mind if you are not one of those users.
+///
+/// Libraries have a habit of escaping their original use, so be
+/// careful if you find yourself using reqwless to call external APIs.
+///
+/// This NoVerifyProvider also seeds from u64, which is another choice
+/// that may differ depending on your requirements.
+#[cfg(feature = "embedded-tls")]
+pub struct NoVerifyProvider<RNG: CryptoRngCore, CipherSuite> {
+    pub rng: RNG,
+    pub verifier: NoVerify,
+    _marker: PhantomData<CipherSuite>,
+}
+
+#[cfg(feature = "embedded-tls")]
+impl<RNG: CryptoRngCore + SeedableRng, T: TlsCipherSuite> NoVerifyProvider<RNG, T> {
+    pub fn new<'a>(tls: &mut TlsConfig<'a>) -> Self {
+        NoVerifyProvider {
+            rng: RNG::seed_from_u64(tls.seed),
+            verifier: NoVerify {},
+            _marker: PhantomData,
+        }
+    }
+}
+
+#[cfg(feature = "embedded-tls")]
+impl<RNG: CryptoRngCore, T: TlsCipherSuite> CryptoProvider for NoVerifyProvider<RNG, T> {
+    type CipherSuite = T;
+    type Signature = &'static [u8];
+
+    fn rng(&mut self) -> impl embedded_tls::CryptoRngCore {
+        &mut self.rng
+    }
+
+    fn verifier(&mut self) -> Result<&mut impl TlsVerifier<Self::CipherSuite>, embedded_tls::TlsError> {
+        Ok(&mut self.verifier)
+    }
+}
+
 impl<'a, T, D> HttpClient<'a, T, D>
 where
     T: TcpConnect + 'a,
@@ -152,18 +206,16 @@ where
             #[cfg(feature = "embedded-tls")]
             if let Some(tls) = self.tls.as_mut() {
                 use embedded_tls::{TlsConfig, TlsContext};
-                use rand_chacha::ChaCha8Rng;
-                use rand_core::{RngCore, SeedableRng};
-                let mut rng = ChaCha8Rng::seed_from_u64(tls.seed);
-                tls.seed = rng.next_u64();
+                use rand_core::RngCore;
+                let mut provider = NoVerifyProvider::<rand_chacha::ChaCha8Rng, embedded_tls::Aes128GcmSha256>::new(tls);
+                tls.seed = provider.rng.next_u64();
                 let mut config = TlsConfig::new().with_server_name(url.host());
                 if let TlsVerify::Psk { identity, psk } = tls.verify {
                     config = config.with_psk(psk, &[identity]);
                 }
                 let mut conn: embedded_tls::TlsConnection<'conn, T::Connection<'conn>, embedded_tls::Aes128GcmSha256> =
                     embedded_tls::TlsConnection::new(conn, tls.read_buffer, tls.write_buffer);
-                conn.open::<_, embedded_tls::NoVerify>(TlsContext::new(&config, &mut rng))
-                    .await?;
+                conn.open::<_>(TlsContext::new(&config, &mut provider)).await?;
                 Ok(HttpConnection::Tls(conn))
             } else {
                 Ok(HttpConnection::Plain(conn))
