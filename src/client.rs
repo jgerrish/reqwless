@@ -732,6 +732,10 @@ mod tests {
             self.0.extend_from_slice(buf);
             Ok(buf.len())
         }
+
+        async fn flush(&mut self) -> Result<(), Self::Error> {
+            Ok(())
+        }
     }
 
     #[tokio::test]
