@@ -537,10 +537,10 @@ mod tests {
 
     use super::{Status, StatusCode};
     use crate::{
-        Error, TryBufRead,
         reader::BufferingReader,
         request::Method,
-        response::{Response, chunked::ChunkedBodyReader},
+        response::{chunked::ChunkedBodyReader, Response},
+        Error, TryBufRead,
     };
 
     #[tokio::test]

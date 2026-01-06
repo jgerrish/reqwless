@@ -734,7 +734,7 @@ mod tests {
         }
 
         async fn flush(&mut self) -> Result<(), Self::Error> {
-            Ok(())
+            self.0.flush().await
         }
     }
 
